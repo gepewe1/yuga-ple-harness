@@ -1,0 +1,17 @@
+# Local secrets / env — never commit keys or tokens
+*.env
+local.env
+.env*
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Kit / Harbor run output (artifacts/ IS committed; runs/ is not)
+runs/
+.cache/
+
+# OS / editor
+.DS_Store
+*.swp

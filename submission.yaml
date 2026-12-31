@@ -1,0 +1,11 @@
+name: yuga-ple-harness
+model_api: google-cloud/gemini-3.1-pro-preview
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  # 30 (was 60): dev runs on free-tier quota + 6h CI job cap; each task must
+  # finish far below its 360-min limit and leave quota for the next task.
+  # Revisit before final commit if dev logs show turn-cap truncation.
+  PLE_MAX_TURNS: "30"

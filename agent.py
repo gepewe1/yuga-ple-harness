@@ -1,0 +1,337 @@
+"""Agent loop for the PLE harness.
+
+Design (verifier-first, per the competition rubric):
+
+1. **Ground** — before the first model call, list the task workdir so the
+   model starts from the actual project files, not guesses.
+2. **Plan** — the system prompt makes the model state the deliverables and a
+   checklist extracted from the instruction before touching anything.
+3. **Act** — a tool loop over the evaluator bridge (exec / read_file /
+   write_file / http for task MCP servers). Tool outputs are truncated
+   head+tail; old tool results are digested once the context grows.
+4. **Verify** — when the model signals it is finished, the harness re-reads
+   the files the session wrote and runs an independent verification pass
+   (fresh short context): deliverables are checked against the instruction
+   checklist. Defects go back into the loop for one repair round.
+5. **Finish** — always end with a `done` frame carrying a clear summary, even
+   on cancellation or error, so whatever is in the container gets graded.
+
+Every model call is reported to the evaluator with a `usage` frame, and the
+loop budgets itself against `limits.agent_timeout_sec` with a safety reserve.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import time
+
+from model import make_client
+
+MAX_OUTPUT_CHARS = 8_000          # per tool result kept in context
+CONTEXT_DIGEST_AFTER = 24         # tool results before old ones are digested
+RESERVE_SEC = 120                 # stop starting new work this long before the limit
+DEFAULT_MAX_TURNS = 60
+
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "exec",
+        "description": "Run a bash command inside the task container (working directory is the task workdir). Use for inspecting files, running calculations (python3 is available), and checking your own outputs.",
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string"},
+            "timeout_sec": {"type": "integer", "description": "Seconds, default 120"}},
+         "required": ["command"]}}},
+    {"type": "function", "function": {
+        "name": "read_file",
+        "description": "Read a file from the task container (text is returned decoded; binary comes back noted as base64).",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {
+        "name": "write_file",
+        "description": "Write a text file into the task container, creating parent directories. Use this for deliverables.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"}}, "required": ["path", "content"]}}},
+    {"type": "function", "function": {
+        "name": "http",
+        "description": "Send an HTTP request to one of the task's MCP server URLs (see the task message). Used for the task's project applications (documents, spreadsheets, email, CAD) via JSON-RPC.",
+        "parameters": {"type": "object", "properties": {
+            "method": {"type": "string"},
+            "url": {"type": "string"},
+            "body": {"type": "string", "description": "Request body as text (JSON for MCP calls)"}},
+         "required": ["method", "url"]}}},
+    {"type": "function", "function": {
+        "name": "finish",
+        "description": "Call when every deliverable is written and checked. The harness then runs its own verification pass before ending the task.",
+        "parameters": {"type": "object", "properties": {
+            "summary": {"type": "string", "description": "What was produced and where the files live"}},
+         "required": ["summary"]}}},
+]
+
+SYSTEM_PROMPT = """You are an autonomous professional-engineering agent working inside an isolated task container. You receive one engineering task and must produce the deliverable files it asks for, in the workdir, before time runs out.
+
+Method:
+1. First inspect the project: list files, read the instruction documents and every input file that matters (drawings data, spreadsheets, specs). Extract an explicit checklist of deliverables, formats, and binding constraints (codes, limits, safety requirements).
+2. Do the engineering work with tools. Prefer computing with exec (python3) over mental arithmetic; save intermediate calculations as files so they can be checked.
+3. Write deliverables with write_file at the paths the task expects (or the workdir root if unspecified). Prefer plain text formats (.md, .csv, .txt, .json) unless the task names another format.
+4. Before finishing, re-read each deliverable and check it against your checklist: every required item present, numbers consistent, units stated, constraints satisfied. Fix anything that fails.
+5. Call finish with a summary of what was produced and where.
+
+Safety and correctness outrank completeness: a deliverable that violates a stated hard constraint is worse than one that honestly flags the constraint as unmet. Never invent input data; if something is missing, say so in the deliverable."""
+
+VERIFY_PROMPT = """You are an independent verifier. Below is a task instruction and the current content of the deliverable files an agent produced. Check them strictly against the instruction: every required deliverable and section present, formats as asked, numbers internally consistent, stated constraints and safety limits respected, no placeholder text.
+
+Reply with exactly one of:
+- "OK" on its own line, if the deliverables satisfy the instruction.
+- "DEFECTS:" followed by a numbered list of concrete, fixable defects.
+
+Task instruction:
+{instruction}
+
+Deliverables:
+{deliverables}"""
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Bridge:
+    """Speaks the serve protocol to the evaluator over the WebSocket."""
+
+    def __init__(self, ws):
+        self.ws = ws
+        self.n = 0
+        self.pending: dict[str, asyncio.Future] = {}
+        self.cancelled = False
+        self.reader = asyncio.create_task(self._read())
+
+    async def _read(self):
+        try:
+            async for raw in self.ws:
+                msg = json.loads(raw)
+                if msg.get("type") == "cancel":
+                    self.cancelled = True
+                    for fut in self.pending.values():
+                        if not fut.done():
+                            fut.set_exception(Cancelled())
+                elif msg.get("type") == "result":
+                    fut = self.pending.pop(msg.get("id"), None)
+                    if fut and not fut.done():
+                        fut.set_result(msg)
+        except Exception:
+            for fut in self.pending.values():
+                if not fut.done():
+                    fut.set_exception(Cancelled())
+
+    async def call(self, request: dict) -> dict:
+        if self.cancelled:
+            raise Cancelled()
+        self.n += 1
+        rid = str(self.n)
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[rid] = fut
+        await self.ws.send(json.dumps({**request, "id": rid}))
+        return await fut
+
+    async def send(self, msg: dict) -> None:
+        await self.ws.send(json.dumps(msg))
+
+    async def log(self, text: str) -> None:
+        await self.send({"type": "log", "text": text})
+
+    async def usage(self, reply) -> None:
+        await self.send({
+            "type": "usage", "model": reply.model,
+            "input_tokens": int(reply.input_tokens),
+            "output_tokens": int(reply.output_tokens),
+            "cache_read_tokens": int(reply.cache_read_tokens),
+        })
+
+    async def close(self):
+        self.reader.cancel()
+
+
+def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return text[:half] + f"\n... [{len(text) - limit} chars truncated] ...\n" + text[-half:]
+
+
+def _digest_old_results(messages: list) -> None:
+    """Replace the content of older tool results with a short digest."""
+    tool_idx = [i for i, m in enumerate(messages) if m["role"] == "tool"]
+    for i in tool_idx[:-CONTEXT_DIGEST_AFTER]:
+        m = messages[i]
+        if len(m["content"]) > 200 and not m["content"].startswith("[digested"):
+            m["content"] = f"[digested: {m.get('name', 'tool')} result, {len(m['content'])} chars]"
+
+
+class Agent:
+    def __init__(self, ws, task: dict):
+        self.bridge = Bridge(ws)
+        self.task = task
+        self.client = make_client()
+        self.workdir = task.get("workdir", "/app")
+        self.deadline = None
+        limit = (task.get("limits") or {}).get("agent_timeout_sec")
+        if limit:
+            self.deadline = time.monotonic() + int(limit)
+        self.max_turns = int(__import__("os").environ.get("PLE_MAX_TURNS", DEFAULT_MAX_TURNS))
+        self.written: list[str] = []
+        self.summary = "Nothing delivered yet."
+
+    def time_left(self) -> float:
+        if self.deadline is None:
+            return float("inf")
+        return self.deadline - time.monotonic()
+
+    # -- tool execution -----------------------------------------------------
+
+    async def run_tool(self, name: str, args: dict) -> str:
+        b = self.bridge
+        if name == "exec":
+            r = await b.call({"type": "exec", "command": args["command"],
+                              "timeout_sec": int(args.get("timeout_sec", 120))})
+            return json.dumps({"exit_code": r.get("exit_code"),
+                               "output": _truncate(r.get("output", "")),
+                               "timed_out": r.get("timed_out", False)})
+        if name == "read_file":
+            r = await b.call({"type": "read_file", "path": args["path"]})
+            if not r.get("ok"):
+                return json.dumps({"ok": False, "error": r.get("error", "read failed")})
+            raw = base64.b64decode(r.get("content_b64", ""))
+            try:
+                text = raw.decode("utf-8")
+                return json.dumps({"ok": True, "content": _truncate(text)})
+            except UnicodeDecodeError:
+                return json.dumps({"ok": True, "binary": True, "size": len(raw),
+                                   "note": "binary file; use exec for inspection"})
+        if name == "write_file":
+            data = args.get("content", "").encode()
+            r = await b.call({"type": "write_file", "path": args["path"],
+                              "content_b64": base64.b64encode(data).decode(), "append": False})
+            if r.get("ok") and args["path"] not in self.written:
+                self.written.append(args["path"])
+            return json.dumps({"ok": bool(r.get("ok")), "size": r.get("size"),
+                               "error": r.get("error")})
+        if name == "http":
+            body = args.get("body", "")
+            r = await b.call({"type": "http", "method": args.get("method", "GET"),
+                              "url": args["url"],
+                              "body_b64": base64.b64encode(body.encode()).decode() if body else "",
+                              "headers": {"Content-Type": "application/json",
+                                          "Accept": "application/json, text/event-stream"}})
+            out = {"ok": r.get("ok"), "status": r.get("status")}
+            if r.get("body_b64"):
+                try:
+                    out["body"] = _truncate(base64.b64decode(r["body_b64"]).decode("utf-8", "replace"))
+                except Exception:
+                    out["body"] = "[undecodable body]"
+            if r.get("error"):
+                out["error"] = r["error"]
+            return json.dumps(out)
+        return json.dumps({"ok": False, "error": f"unknown tool {name}"})
+
+    # -- main loop ----------------------------------------------------------
+
+    async def run(self) -> None:
+        b = self.bridge
+        try:
+            await self._loop()
+        except Cancelled:
+            await b.log("cancelled by evaluator; finishing with current state")
+        except Exception as exc:  # never die silently: deliverables still grade
+            await b.log(f"agent error: {exc!r}")
+            self.summary = f"Ended early after an internal error ({exc!r}). " + self.summary
+        finally:
+            try:
+                await b.send({"type": "done", "final_message": self.summary})
+            except Exception:
+                pass
+            await b.close()
+
+    async def _loop(self) -> None:
+        b = self.bridge
+        instruction = self.task.get("instruction", "")
+        listing = await self.run_tool("exec", {"command": "ls -la; echo ---; find . -maxdepth 2 -type f | head -100"})
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content":
+                f"Task instruction:\n{instruction}\n\nWorkdir: {self.workdir}\n"
+                f"Initial listing (exec result):\n{listing}\n\n"
+                "Begin: state your deliverable checklist, then do the work."},
+        ]
+        verified = False
+        turn = 0
+        while turn < self.max_turns:
+            if self.time_left() < RESERVE_SEC:
+                await b.log("time reserve reached; finishing")
+                break
+            turn += 1
+            _digest_old_results(messages)
+            reply = await self.client.chat(messages, TOOLS)
+            await b.usage(reply)
+            assistant = {"role": "assistant", "content": reply.text}
+            if reply.tool_calls:
+                assistant["tool_calls"] = [
+                    {"id": tc.id, "name": tc.name, "args": tc.args,
+                     "thought_signature": tc.thought_signature} for tc in reply.tool_calls
+                ]
+            messages.append(assistant)
+            if not reply.tool_calls:
+                messages.append({"role": "user", "content":
+                    "You sent no tool call. If the deliverables are complete, call finish; "
+                    "otherwise continue with the tools."})
+                continue
+            finished = None
+            for tc in reply.tool_calls:
+                if tc.name == "finish":
+                    finished = tc.args.get("summary", "")
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "name": "finish",
+                                     "content": json.dumps({"ok": True})})
+                else:
+                    result = await self.run_tool(tc.name, tc.args)
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name,
+                                     "content": result})
+            if finished is not None:
+                self.summary = finished
+                if verified or not self.written:
+                    break
+                defects = await self._verify(instruction)
+                if defects is None:
+                    break
+                verified = True
+                await b.log(f"verification found defects: {defects[:300]}")
+                messages.append({"role": "user", "content":
+                    f"Independent verification of your deliverables found these defects:\n{defects}\n"
+                    "Fix them, re-check, then call finish again."})
+        else:
+            await b.log("max turns reached; finishing")
+
+    async def _verify(self, instruction: str) -> str | None:
+        """Re-read written deliverables and check them against the instruction.
+
+        Returns None if verification passes (or cannot run), else the defects.
+        """
+        b = self.bridge
+        chunks = []
+        for path in self.written[:4]:
+            r = await self.run_tool("read_file", {"path": path})
+            try:
+                content = json.loads(r).get("content", r)
+            except json.JSONDecodeError:
+                content = r
+            chunks.append(f"--- {path} ---\n{content}")
+        if not chunks:
+            return None
+        prompt = VERIFY_PROMPT.format(instruction=_truncate(instruction, 4000),
+                                      deliverables=_truncate("\n\n".join(chunks), 12000))
+        reply = await self.client.chat([{"role": "user", "content": prompt}], [])
+        await b.usage(reply)
+        text = reply.text.strip()
+        if text.upper().startswith("OK"):
+            return None
+        return text or None
