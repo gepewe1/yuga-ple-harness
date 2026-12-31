@@ -1,0 +1,156 @@
+name: PLE dev (kit check + checks waves)
+
+# Thin-entry dev route: free GitHub Actions runners (4 vCPU / 16 GB, Docker
+# native) run the PLE kit check and the checks-graded dev tasks sequentially.
+# Secrets are referenced by name only and installed by the repo owner:
+#   HF_TOKEN        - Hugging Face read token (gated dev dataset)
+#   GEMINI_API_KEY  - Gemini free-tier API key (dev model + judge endpoint)
+# The committed submission.yaml declares the Stage-2 google-cloud model;
+# each job overlays an openai-compatible dev model on its local copy only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      wave:
+        description: "Which jobs to run"
+        type: choice
+        default: all
+        options: [all, check-only, wave1, wave2, wave3]
+      dev_model:
+        description: "Free-tier model name on the Gemini OpenAI-compatible endpoint"
+        type: string
+        default: gemini-4-hydrogen
+
+permissions:
+  contents: read
+
+env:
+  HF_TOKEN: ${{ secrets.HF_TOKEN }}
+  MODEL_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+  JUDGE_BASE_URL: https://generativelanguage.googleapis.com/v1beta/openai/
+  JUDGE_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+  JUDGE_MODEL: ${{ inputs.dev_model }}
+
+jobs:
+  check:
+    name: kit validate + check + artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+      - name: Clone PLE kit
+        run: git clone --depth 1 https://github.com/google-research/ple.git ple-kit
+      - uses: astral-sh/setup-uv@v5
+      - name: Install Harbor
+        run: uv tool install harbor==0.20.0 --with websockets
+      - name: Overlay dev model on local copy
+        env:
+          DEV_MODEL: ${{ inputs.dev_model }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          p = pathlib.Path("entry/submission.yaml")
+          lines = []
+          for line in p.read_text().splitlines():
+              if line.startswith("model_api:"):
+                  lines.append(f"model_api: openai-compatible/{os.environ['DEV_MODEL']}")
+                  lines.append("model_base_url: https://generativelanguage.googleapis.com/v1beta/openai/")
+              else:
+                  lines.append(line)
+          p.write_text("\n".join(lines) + "\n")
+          print(p.read_text())
+          PY
+      - name: kit validate
+        working-directory: ple-kit
+        run: uv run python -m kit validate ../entry
+      - name: kit check (build, smoke, MCP, cancel)
+        working-directory: ple-kit
+        run: uv run python -m kit check ../entry --cancel-test
+      - name: kit artifacts review
+        working-directory: ple-kit
+        run: uv run python -m kit artifacts ../entry
+
+  dev-wave:
+    name: dev ${{ matrix.wave }}
+    needs: check
+    if: inputs.wave != 'check-only'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - wave: wave1
+            tasks: data-hall-mep-routing,data-hall-mep-routing-offset,data-center-site-model
+          - wave: wave2a
+            tasks: roof-deck-design,wind-diaphragm-shear,seismic-diaphragm-shear
+          - wave: wave2b
+            tasks: heat-rejection-life-cycle-cost,cooling-water-flush-plan,mv-conveyance-study
+          - wave: wave2c
+            tasks: data-hall-device-takeoff,division-26-specifications,frame-extension-method
+          - wave: wave3
+            tasks: lv-cable-sizing,foundation-strategy,eor-review-corrections
+    steps:
+      - name: Skip waves not selected
+        id: gate
+        env:
+          SELECTED: ${{ inputs.wave }}
+          WAVE: ${{ matrix.wave }}
+        run: |
+          if [ "$SELECTED" = "all" ] || [ "${WAVE#"$SELECTED"}" != "$WAVE" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Wave $WAVE not selected (input: $SELECTED); skipping."
+          fi
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          path: entry
+      - name: Clone PLE kit
+        if: steps.gate.outputs.run == 'true'
+        run: git clone --depth 1 https://github.com/google-research/ple.git ple-kit
+      - uses: astral-sh/setup-uv@v5
+        if: steps.gate.outputs.run == 'true'
+      - name: Install Harbor
+        if: steps.gate.outputs.run == 'true'
+        run: uv tool install harbor==0.20.0 --with websockets
+      - name: Overlay dev model on local copy
+        if: steps.gate.outputs.run == 'true'
+        env:
+          DEV_MODEL: ${{ inputs.dev_model }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          p = pathlib.Path("entry/submission.yaml")
+          lines = []
+          for line in p.read_text().splitlines():
+              if line.startswith("model_api:"):
+                  lines.append(f"model_api: openai-compatible/{os.environ['DEV_MODEL']}")
+                  lines.append("model_base_url: https://generativelanguage.googleapis.com/v1beta/openai/")
+              else:
+                  lines.append(line)
+          p.write_text("\n".join(lines) + "\n")
+          print(p.read_text())
+          PY
+      - name: Run dev tasks (${{ matrix.wave }})
+        if: steps.gate.outputs.run == 'true'
+        working-directory: ple-kit
+        run: >-
+          uv run python eval/run.py ../entry
+          --tasks ${{ matrix.tasks }}
+          --trials 1 --attempts 1
+          --out runs/${{ matrix.wave }}
+      - name: Upload artifacts and run logs
+        if: always() && steps.gate.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-${{ matrix.wave }}-artifacts
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            entry/artifacts/
+            ple-kit/runs/
