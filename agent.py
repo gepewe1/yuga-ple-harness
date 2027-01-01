@@ -81,7 +81,7 @@ Method:
 
 Safety and correctness outrank completeness: a deliverable that violates a stated hard constraint is worse than one that honestly flags the constraint as unmet. Never invent input data; if something is missing, say so in the deliverable.
 
-MCP project applications: if the task message lists MCP servers, the project data (documents, spreadsheets, email, CAD) lives behind those servers, NOT in the filesystem — there is no mcp.txt or similar file to cat, and exec has no network route to them. Reach them only with the http tool, speaking JSON-RPC 2.0: POST {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ple-harness","version":"1.0"}}} to the server URL, note the Mcp-Session-Id response header, POST notifications/initialized, then tools/list to discover the app tools and tools/call to use them, passing Mcp-Session-Id (and MCP-Protocol-Version from initialize) in headers on every later call."""
+MCP project applications: if the task message lists MCP servers, the project data (documents, spreadsheets, email, CAD) lives behind those servers, NOT in the filesystem, and exec has no network route to them. Your FIRST tool call on such a task is the http initialize POST below — do not inspect the filesystem for MCP data first, and never cat a deliverable file (e.g. mcp.txt) before you have written it: it does not exist until you create it from the MCP tool's answer. Reach the servers only with the http tool, speaking JSON-RPC 2.0: POST {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ple-harness","version":"1.0"}}} to the server URL, note the Mcp-Session-Id response header, POST notifications/initialized, then tools/list to discover the app tools and tools/call to use them, passing Mcp-Session-Id (and MCP-Protocol-Version from initialize) in headers on every later call."""
 
 VERIFY_PROMPT = """You are an independent verifier. Below is a task instruction and the current content of the deliverable files an agent produced. Check them strictly against the instruction: every required deliverable and section present, formats as asked, numbers internally consistent, stated constraints and safety limits respected, no placeholder text.
 
@@ -188,6 +188,7 @@ class Agent:
         self.max_turns = int(__import__("os").environ.get("PLE_MAX_TURNS", DEFAULT_MAX_TURNS))
         self.written: list[str] = []
         self.summary = "Nothing delivered yet."
+        self.mcp_servers = task.get("mcp_servers") or []
 
     def time_left(self) -> float:
         if self.deadline is None:
@@ -196,8 +197,43 @@ class Agent:
 
     # -- tool execution -----------------------------------------------------
 
+    def _mcp_guard(self, name: str, args: dict) -> str | None:
+        """Block the observed failure: cat-ing for MCP data in the filesystem.
+
+        Prompt text alone did not stop it (kit check run #5), so intercept
+        deterministically: on an MCP task, exec/read_file aimed at mcp.txt
+        before it is written, or exec curl/wget to an MCP URL, returns
+        guidance instead of running.
+        """
+        if not self.mcp_servers:
+            return None
+        target = ""
+        if name == "exec":
+            target = args.get("command", "")
+        elif name == "read_file":
+            target = args.get("path", "")
+        else:
+            return None
+        urls = [s.get("url", "") for s in self.mcp_servers]
+        unwritten_mcp_txt = ("mcp.txt" in target
+                             and not any(p.endswith("mcp.txt") for p in self.written))
+        exec_to_mcp = name == "exec" and any(u and u in target for u in urls)
+        if unwritten_mcp_txt or exec_to_mcp:
+            listing = ", ".join(f"{s.get('name', 'apps')}: {s.get('url', '')}"
+                                for s in self.mcp_servers)
+            return json.dumps({"ok": False, "error":
+                "Blocked: MCP data is not in the filesystem and mcp.txt does "
+                "not exist until you write it. Use the http tool now: POST "
+                "JSON-RPC initialize to the MCP server URL, then "
+                "notifications/initialized, tools/list, tools/call. "
+                f"Servers: {listing}"})
+        return None
+
     async def run_tool(self, name: str, args: dict) -> str:
         b = self.bridge
+        blocked = self._mcp_guard(name, args)
+        if blocked is not None:
+            return blocked
         if name == "exec":
             r = await b.call({"type": "exec", "command": args["command"],
                               "timeout_sec": int(args.get("timeout_sec", 120))})
@@ -294,8 +330,9 @@ class Agent:
                 "via the http tool with JSON-RPC, never via exec/files):\n"
                 + "\n".join(f"- {s.get('name', 'apps')}: {s.get('url', '')}"
                             for s in mcp_servers)
-                + "\nStart by POSTing initialize to that URL with the http tool, "
-                  "then notifications/initialized and tools/list.\n")
+                + "\nYour first tool call MUST be POSTing initialize to that "
+                  "URL with the http tool, then notifications/initialized "
+                  "and tools/list. Do not cat any file looking for MCP data.\n")
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content":

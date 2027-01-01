@@ -119,16 +119,23 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 # OpenAI Chat Completions transport (evaluation + proxied local runs)
 # ---------------------------------------------------------------------------
 
-def _to_openai_messages(messages: list) -> list:
+def _to_openai_messages(messages: list, model: str = "") -> list:
     """Translate the internal conversation to strict OpenAI Chat Completions.
 
     The internal assistant entries carry tool calls as
     ``{id, name, args, thought_signature}`` (the shape the native Gemini
     transport needs). Sending that verbatim to an OpenAI-compatible endpoint
-    (e.g. Gemini's) is rejected with HTTP 400: tool calls must be
-    ``{id, type: "function", function: {name, arguments: "<json string>"}}``
-    and unknown fields such as ``thought_signature`` / tool-message ``name``
-    must not be present.
+    is rejected with HTTP 400: tool calls must be
+    ``{id, type: "function", function: {name, arguments: "<json string>"}}``.
+
+    Gemini 3/4 additionally require the thought signature issued with a
+    function call to be echoed back, on the OpenAI-compatible endpoint as
+    ``extra_content.google.thought_signature``; dropping it (the previous
+    behaviour) makes the turn after the first tool call fail with HTTP 400
+    "Function call is missing a thought_signature". Only the first of
+    parallel calls carries one. If no call in a turn has a signature (a
+    proxy stripped it) and the model is Gemini, Google's documented
+    placeholder goes on the first call so validation still passes.
     """
     out = []
     for m in messages:
@@ -140,14 +147,22 @@ def _to_openai_messages(messages: list) -> list:
                     calls.append(tc)
                     continue
                 args = tc.get("args") or {}
-                calls.append({
+                call = {
                     "id": tc.get("id") or "call-0",
                     "type": "function",
                     "function": {
                         "name": tc.get("name", ""),
                         "arguments": args if isinstance(args, str) else json.dumps(args),
                     },
-                })
+                }
+                if tc.get("thought_signature"):
+                    call["extra_content"] = {"google": {
+                        "thought_signature": tc["thought_signature"]}}
+                calls.append(call)
+            signed = any(c.get("extra_content") for c in calls)
+            if not signed and "gemini" in model.lower() and calls:
+                calls[0]["extra_content"] = {"google": {
+                    "thought_signature": "skip_thought_signature_validator"}}
             out.append({"role": "assistant",
                         "content": m.get("content") or None,
                         "tool_calls": calls})
@@ -167,7 +182,8 @@ class OpenAICompatClient:
         self.model = os.environ["MODEL_NAME"]
 
     async def chat(self, messages: list, tools: list) -> Reply:
-        body = {"model": self.model, "messages": _to_openai_messages(messages)}
+        body = {"model": self.model,
+                "messages": _to_openai_messages(messages, self.model)}
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
@@ -183,7 +199,11 @@ class OpenAICompatClient:
                 args = json.loads(fn.get("arguments") or "{}")
             except json.JSONDecodeError:
                 args = {}
-            calls.append(ToolCall(id=tc.get("id") or f"call-{i}", name=fn.get("name", ""), args=args))
+            signature = ((tc.get("extra_content") or {}).get("google") or {}
+                         ).get("thought_signature", "")
+            calls.append(ToolCall(id=tc.get("id") or f"call-{i}",
+                                  name=fn.get("name", ""), args=args,
+                                  thought_signature=signature))
         usage = out.get("usage") or {}
         details = usage.get("prompt_tokens_details") or {}
         return Reply(
