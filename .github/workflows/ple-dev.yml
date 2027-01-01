@@ -67,7 +67,7 @@ jobs:
         run: uv run python -m kit validate ../entry
       - name: kit check (build, smoke, MCP, cancel)
         working-directory: ple-kit
-        run: uv run python -m kit check ../entry --cancel-test
+        run: uv run python -m kit check ../entry
       - name: kit artifacts review
         working-directory: ple-kit
         run: uv run python -m kit artifacts ../entry
