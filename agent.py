@@ -546,17 +546,43 @@ class Agent:
                     next((p for p in reversed(self.written)
                           if p.lower().endswith("." + ext)), None) or \
                     (self.written[-1] if self.written else None)
-                if src and src != dst:
+                if ext == "zip":
+                    # A renamed text/script file is not a zip: graders that
+                    # open submission.zip would reject it. Copy only a
+                    # source that is already a valid zip; otherwise build
+                    # a valid zip from the summary plus the agent's files.
+                    code = (
+                        "import os,shutil,sys,zipfile\n"
+                        "dst,summary,src=sys.argv[1],sys.argv[2],sys.argv[3]\n"
+                        "files=sys.argv[4:]\n"
+                        "os.makedirs(os.path.dirname(dst),exist_ok=True)\n"
+                        "if src and src!=dst and zipfile.is_zipfile(src):\n"
+                        "    shutil.copyfile(src,dst)\n"
+                        "else:\n"
+                        "    seen=set()\n"
+                        "    with zipfile.ZipFile(dst,'w',zipfile.ZIP_DEFLATED) as z:\n"
+                        "        z.writestr('summary.txt',summary)\n"
+                        "        seen.add('summary.txt')\n"
+                        "        for p in files:\n"
+                        "            if p==dst or not os.path.isfile(p):\n"
+                        "                continue\n"
+                        "            arc=os.path.basename(p) or 'file'\n"
+                        "            stem,dot,suf=arc.rpartition('.')\n"
+                        "            n=1\n"
+                        "            while arc in seen:\n"
+                        "                n+=1\n"
+                        "                arc=(f'{stem}_{n}.{suf}' if dot else f'{arc}_{n}')\n"
+                        "            seen.add(arc)\n"
+                        "            z.write(p,arc)\n")
+                    relevant = list(dict.fromkeys(reversed(self.written)))[:20]
+                    args = " ".join(shlex.quote(a) for a in
+                                    [dst, self.summary, src or "", *relevant])
+                    await self.run_tool("exec", {"command":
+                        f"python3 -c {shlex.quote(code)} {args}"})
+                elif src and src != dst:
                     await self.run_tool("exec", {"command":
                         f"mkdir -p {shlex.quote(dst.rsplit('/', 1)[0])} && "
                         f"cp -- {shlex.quote(src)} {shlex.quote(dst)}"})
-                elif ext == "zip":
-                    code = ("import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w');"
-                            "z.writestr('summary.txt',sys.argv[2]); z.close()")
-                    await self.run_tool("exec", {"command":
-                        f"mkdir -p {shlex.quote(dst.rsplit('/', 1)[0])} && "
-                        f"python3 -c {shlex.quote(code)} {shlex.quote(dst)} "
-                        f"{shlex.quote(self.summary)}"})
                 else:
                     text = self.summary
                     if ext == "py":
