@@ -75,7 +75,7 @@ SYSTEM_PROMPT = """You are an autonomous professional-engineering agent working 
 Method:
 1. First inspect the project: list files, read the instruction documents and every input file that matters (drawings data, spreadsheets, specs). Extract an explicit checklist of deliverables, formats, and binding constraints (codes, limits, safety requirements).
 2. Do the engineering work with tools. Prefer computing with exec (python3) over mental arithmetic; save intermediate calculations as files so they can be checked.
-3. Write deliverables with write_file at the paths the task expects (or the workdir root if unspecified). Prefer plain text formats (.md, .csv, .txt, .json) unless the task names another format.
+3. Write deliverables with write_file at the EXACT paths the task instruction names. Graders read only specific deliverable paths, almost always under /app/files/... (e.g. /app/files/<project>/output/solution.py) or /filesystem/.../output/submission.zip — a file in the workdir root or anywhere else scores zero. Extract the exact deliverable path(s) from the instruction (including any output/ subfolder and exact filename) before writing, and write there. If the instruction truly names no path, write under /app/files/. Prefer plain text formats (.md, .csv, .txt, .json) unless the task names another format. NEVER call finish before at least one deliverable file exists at its expected path; a summary in chat is not a deliverable.
 4. Before finishing, re-read each deliverable and check it against your checklist: every required item present, numbers consistent, units stated, constraints satisfied. Fix anything that fails.
 5. Call finish with a summary of what was produced and where.
 
@@ -341,7 +341,11 @@ class Agent:
                 f"Initial listing (exec result):\n{listing}\n\n"
                 "Begin: state your deliverable checklist, then do the work."},
         ]
+        # Marker so the finish guard can tell deliverables written during
+        # this session from input files that were already in the container.
+        await self.run_tool("exec", {"command": "touch /tmp/.ple_session_start"})
         verified = False
+        finish_rejections = 0
         turn = 0
         while turn < self.max_turns:
             if b.cancelled:
@@ -377,6 +381,25 @@ class Agent:
                                      "content": result})
             if finished is not None:
                 self.summary = finished
+                if not self.written and finish_rejections < 3:
+                    # Wave-1 failure: agent finished with zero files under
+                    # files/ and scored 0. Reject finish until a deliverable
+                    # exists (write_file or exec-created under the graded
+                    # roots), instead of breaking with nothing to grade.
+                    created = await self._created_deliverables()
+                    if not created:
+                        finish_rejections += 1
+                        await b.log("finish rejected: no deliverable files written yet")
+                        messages.append({"role": "user", "content":
+                            "FINISH REJECTED: you have not written any deliverable file. "
+                            "The grader reads only the exact deliverable path(s) named in "
+                            "the task instruction, almost always under /app/files/... "
+                            "(e.g. /app/files/<project>/output/solution.py) or "
+                            "/filesystem/.../output/submission.zip. A chat summary scores "
+                            "zero. Write the deliverable NOW with write_file at that exact "
+                            "path (create the full content, not a placeholder), verify it "
+                            "exists with exec ls, then call finish again."})
+                        continue
                 if verified or not self.written:
                     break
                 defects = await self._verify(instruction)
@@ -389,6 +412,21 @@ class Agent:
                     "Fix them, re-check, then call finish again."})
         else:
             await b.log("max turns reached; finishing")
+
+    async def _created_deliverables(self) -> list[str]:
+        """Files created/changed this session under the graded roots.
+
+        Covers deliverables written via exec (zip, scripts) that never pass
+        through write_file, so the finish guard does not reject real work.
+        """
+        r = await self.run_tool("exec", {"command":
+            "find /app/files /filesystem /app/output -type f "
+            "-newer /tmp/.ple_session_start 2>/dev/null | head -20"})
+        try:
+            out = json.loads(r).get("output", "")
+        except json.JSONDecodeError:
+            return []
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
 
     async def _verify(self, instruction: str) -> str | None:
         """Re-read written deliverables and check them against the instruction.
