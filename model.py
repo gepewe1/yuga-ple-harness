@@ -58,6 +58,15 @@ def _is_retryable(status: int) -> bool:
     return status in (408, 409, 429, 500, 502, 503, 504)
 
 
+class HttpStatusError(Exception):
+    """HTTP error carrying the response body, so a 400 says what was wrong."""
+
+    def __init__(self, code: int, body: str):
+        super().__init__(f"HTTP {code}: {body[:600]}")
+        self.code = code
+        self.body = body
+
+
 async def _post_json(url: str, body: dict, headers: dict, timeout: float = 600.0,
                      surrogate: bool = False) -> dict:
     """POST JSON with retry/backoff. Runs the blocking HTTP call in a thread."""
@@ -73,15 +82,22 @@ async def _post_json(url: str, body: dict, headers: dict, timeout: float = 600.0
             from dynamic_credentials import add_surrogate_to_request
             add_surrogate_to_request(req, "custom.gemini", allowed_hosts=[GEMINI_HOST])
         opener = urllib.request.build_opener(_NoRedirect())
-        with opener.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode())
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read().decode("utf-8", "replace")
+            except Exception:
+                detail = ""
+            raise HttpStatusError(exc.code, detail) from None
 
     delay = 2.0
     last_exc: Exception | None = None
     for attempt in range(6):
         try:
             return await asyncio.to_thread(_once)
-        except urllib.error.HTTPError as exc:
+        except HttpStatusError as exc:
             if not _is_retryable(exc.code) or attempt == 5:
                 raise
             last_exc = exc
@@ -103,6 +119,47 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 # OpenAI Chat Completions transport (evaluation + proxied local runs)
 # ---------------------------------------------------------------------------
 
+def _to_openai_messages(messages: list) -> list:
+    """Translate the internal conversation to strict OpenAI Chat Completions.
+
+    The internal assistant entries carry tool calls as
+    ``{id, name, args, thought_signature}`` (the shape the native Gemini
+    transport needs). Sending that verbatim to an OpenAI-compatible endpoint
+    (e.g. Gemini's) is rejected with HTTP 400: tool calls must be
+    ``{id, type: "function", function: {name, arguments: "<json string>"}}``
+    and unknown fields such as ``thought_signature`` / tool-message ``name``
+    must not be present.
+    """
+    out = []
+    for m in messages:
+        role = m["role"]
+        if role == "assistant" and m.get("tool_calls"):
+            calls = []
+            for tc in m["tool_calls"]:
+                if "function" in tc:  # already OpenAI-shaped
+                    calls.append(tc)
+                    continue
+                args = tc.get("args") or {}
+                calls.append({
+                    "id": tc.get("id") or "call-0",
+                    "type": "function",
+                    "function": {
+                        "name": tc.get("name", ""),
+                        "arguments": args if isinstance(args, str) else json.dumps(args),
+                    },
+                })
+            out.append({"role": "assistant",
+                        "content": m.get("content") or None,
+                        "tool_calls": calls})
+        elif role == "tool":
+            out.append({"role": "tool",
+                        "tool_call_id": m.get("tool_call_id", ""),
+                        "content": m.get("content", "")})
+        else:
+            out.append({"role": role, "content": m.get("content", "")})
+    return out
+
+
 class OpenAICompatClient:
     def __init__(self) -> None:
         self.base = os.environ["MODEL_BASE_URL"].rstrip("/")
@@ -110,7 +167,7 @@ class OpenAICompatClient:
         self.model = os.environ["MODEL_NAME"]
 
     async def chat(self, messages: list, tools: list) -> Reply:
-        body = {"model": self.model, "messages": messages}
+        body = {"model": self.model, "messages": _to_openai_messages(messages)}
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"

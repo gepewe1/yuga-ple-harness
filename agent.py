@@ -55,11 +55,12 @@ TOOLS = [
             "content": {"type": "string"}}, "required": ["path", "content"]}}},
     {"type": "function", "function": {
         "name": "http",
-        "description": "Send an HTTP request to one of the task's MCP server URLs (see the task message). Used for the task's project applications (documents, spreadsheets, email, CAD) via JSON-RPC.",
+        "description": "Send an HTTP request to one of the task's MCP server URLs (listed in the task message). This is the ONLY way to reach the task's project applications (documents, spreadsheets, email, CAD): they are MCP servers, not files — never try to cat/curl them via exec. Speak JSON-RPC: POST initialize, then notifications/initialized, tools/list, tools/call; reuse the Mcp-Session-Id response header via the headers argument.",
         "parameters": {"type": "object", "properties": {
             "method": {"type": "string"},
             "url": {"type": "string"},
-            "body": {"type": "string", "description": "Request body as text (JSON for MCP calls)"}},
+            "body": {"type": "string", "description": "Request body as text (JSON-RPC for MCP calls)"},
+            "headers": {"type": "object", "description": "Extra headers, e.g. {\"Mcp-Session-Id\": \"...\", \"MCP-Protocol-Version\": \"...\"}"}},
          "required": ["method", "url"]}}},
     {"type": "function", "function": {
         "name": "finish",
@@ -78,7 +79,9 @@ Method:
 4. Before finishing, re-read each deliverable and check it against your checklist: every required item present, numbers consistent, units stated, constraints satisfied. Fix anything that fails.
 5. Call finish with a summary of what was produced and where.
 
-Safety and correctness outrank completeness: a deliverable that violates a stated hard constraint is worse than one that honestly flags the constraint as unmet. Never invent input data; if something is missing, say so in the deliverable."""
+Safety and correctness outrank completeness: a deliverable that violates a stated hard constraint is worse than one that honestly flags the constraint as unmet. Never invent input data; if something is missing, say so in the deliverable.
+
+MCP project applications: if the task message lists MCP servers, the project data (documents, spreadsheets, email, CAD) lives behind those servers, NOT in the filesystem — there is no mcp.txt or similar file to cat, and exec has no network route to them. Reach them only with the http tool, speaking JSON-RPC 2.0: POST {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ple-harness","version":"1.0"}}} to the server URL, note the Mcp-Session-Id response header, POST notifications/initialized, then tools/list to discover the app tools and tools/call to use them, passing Mcp-Session-Id (and MCP-Protocol-Version from initialize) in headers on every later call."""
 
 VERIFY_PROMPT = """You are an independent verifier. Below is a task instruction and the current content of the deliverable files an agent produced. Check them strictly against the instruction: every required deliverable and section present, formats as asked, numbers internally consistent, stated constraints and safety limits respected, no placeholder text.
 
@@ -105,25 +108,28 @@ class Bridge:
         self.n = 0
         self.pending: dict[str, asyncio.Future] = {}
         self.cancelled = False
+        self.cancel_event = asyncio.Event()
         self.reader = asyncio.create_task(self._read())
+
+    def _signal_cancel(self):
+        self.cancelled = True
+        self.cancel_event.set()
+        for fut in self.pending.values():
+            if not fut.done():
+                fut.set_exception(Cancelled())
 
     async def _read(self):
         try:
             async for raw in self.ws:
                 msg = json.loads(raw)
                 if msg.get("type") == "cancel":
-                    self.cancelled = True
-                    for fut in self.pending.values():
-                        if not fut.done():
-                            fut.set_exception(Cancelled())
+                    self._signal_cancel()
                 elif msg.get("type") == "result":
                     fut = self.pending.pop(msg.get("id"), None)
                     if fut and not fut.done():
                         fut.set_result(msg)
         except Exception:
-            for fut in self.pending.values():
-                if not fut.done():
-                    fut.set_exception(Cancelled())
+            self._signal_cancel()
 
     async def call(self, request: dict) -> dict:
         if self.cancelled:
@@ -219,12 +225,16 @@ class Agent:
                                "error": r.get("error")})
         if name == "http":
             body = args.get("body", "")
+            headers = {"Content-Type": "application/json",
+                       "Accept": "application/json, text/event-stream"}
+            if isinstance(args.get("headers"), dict):
+                headers.update({str(k): str(v) for k, v in args["headers"].items()})
             r = await b.call({"type": "http", "method": args.get("method", "GET"),
                               "url": args["url"],
                               "body_b64": base64.b64encode(body.encode()).decode() if body else "",
-                              "headers": {"Content-Type": "application/json",
-                                          "Accept": "application/json, text/event-stream"}})
-            out = {"ok": r.get("ok"), "status": r.get("status")}
+                              "headers": headers})
+            out = {"ok": r.get("ok"), "status": r.get("status"),
+                   "headers": r.get("headers") or {}}
             if r.get("body_b64"):
                 try:
                     out["body"] = _truncate(base64.b64decode(r["body_b64"]).decode("utf-8", "replace"))
@@ -239,16 +249,35 @@ class Agent:
 
     async def run(self) -> None:
         b = self.bridge
+        loop_task = asyncio.create_task(self._loop())
+        cancel_task = asyncio.create_task(b.cancel_event.wait())
         try:
-            await self._loop()
-        except Cancelled:
-            await b.log("cancelled by evaluator; finishing with current state")
-        except Exception as exc:  # never die silently: deliverables still grade
-            await b.log(f"agent error: {exc!r}")
-            self.summary = f"Ended early after an internal error ({exc!r}). " + self.summary
+            done, _ = await asyncio.wait(
+                {loop_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
+            if cancel_task in done and not loop_task.done():
+                # Cancel must produce `done` within 10 s even while a model
+                # call or tool request is in flight: stop the loop now
+                # instead of waiting for the in-flight call to return.
+                loop_task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(loop_task), timeout=3)
+                except (Exception, asyncio.CancelledError):
+                    pass
+                await b.log("cancelled by evaluator; finishing with current state")
+            elif loop_task in done:
+                exc = loop_task.exception()
+                if isinstance(exc, Cancelled):
+                    await b.log("cancelled by evaluator; finishing with current state")
+                elif exc is not None:  # never die silently: deliverables still grade
+                    await b.log(f"agent error: {exc!r}")
+                    self.summary = f"Ended early after an internal error ({exc!r}). " + self.summary
         finally:
+            cancel_task.cancel()
+            if not loop_task.done():
+                loop_task.cancel()
             try:
-                await b.send({"type": "done", "final_message": self.summary})
+                await asyncio.wait_for(
+                    b.send({"type": "done", "final_message": self.summary}), timeout=5)
             except Exception:
                 pass
             await b.close()
@@ -257,16 +286,29 @@ class Agent:
         b = self.bridge
         instruction = self.task.get("instruction", "")
         listing = await self.run_tool("exec", {"command": "ls -la; echo ---; find . -maxdepth 2 -type f | head -100"})
+        mcp_servers = self.task.get("mcp_servers") or []
+        mcp_note = ""
+        if mcp_servers:
+            mcp_note = (
+                "\nMCP servers for this task (project applications; reach ONLY "
+                "via the http tool with JSON-RPC, never via exec/files):\n"
+                + "\n".join(f"- {s.get('name', 'apps')}: {s.get('url', '')}"
+                            for s in mcp_servers)
+                + "\nStart by POSTing initialize to that URL with the http tool, "
+                  "then notifications/initialized and tools/list.\n")
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content":
                 f"Task instruction:\n{instruction}\n\nWorkdir: {self.workdir}\n"
+                f"{mcp_note}"
                 f"Initial listing (exec result):\n{listing}\n\n"
                 "Begin: state your deliverable checklist, then do the work."},
         ]
         verified = False
         turn = 0
         while turn < self.max_turns:
+            if b.cancelled:
+                raise Cancelled()
             if self.time_left() < RESERVE_SEC:
                 await b.log("time reserve reached; finishing")
                 break
