@@ -5,6 +5,7 @@ name: PLE dev (kit check + checks waves)
 # Secrets are referenced by name only and installed by the repo owner:
 #   HF_TOKEN        - Hugging Face read token (gated dev dataset)
 #   GEMINI_API_KEY  - Gemini free-tier API key (dev model + judge endpoint)
+#   ADAPTION_API_KEY - Adaption API key (dev model + judge endpoint)
 # The committed submission.yaml declares the Stage-2 google-cloud model;
 # each job overlays an openai-compatible dev model on its local copy only.
 
@@ -16,19 +17,24 @@ on:
         type: choice
         default: all
         options: [all, check-only, wave1, wave2, wave3]
+      dev_provider:
+        description: "Dev model provider (OpenAI-compatible endpoint)"
+        type: choice
+        default: adaption
+        options: [adaption, gemini]
       dev_model:
-        description: "Free-tier model name on the Gemini OpenAI-compatible endpoint"
+        description: "Model name on the provider endpoint (glm-5.2 for Adaption, gemini-* for Gemini)"
         type: string
-        default: gemini-4-hydrogen
+        default: glm-5.2
 
 permissions:
   contents: read
 
 env:
   HF_TOKEN: ${{ secrets.HF_TOKEN }}
-  MODEL_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-  JUDGE_BASE_URL: https://generativelanguage.googleapis.com/v1beta/openai/
-  JUDGE_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+  MODEL_API_KEY: ${{ inputs.dev_provider == 'adaption' && secrets.ADAPTION_API_KEY || secrets.GEMINI_API_KEY }}
+  JUDGE_BASE_URL: ${{ inputs.dev_provider == 'adaption' && 'https://api.prod.adaptionlabs.ai/api/v1/' || 'https://generativelanguage.googleapis.com/v1beta/openai/' }}
+  JUDGE_API_KEY: ${{ inputs.dev_provider == 'adaption' && secrets.ADAPTION_API_KEY || secrets.GEMINI_API_KEY }}
   JUDGE_MODEL: ${{ inputs.dev_model }}
 
 jobs:
@@ -48,6 +54,7 @@ jobs:
       - name: Overlay dev model on local copy
         env:
           DEV_MODEL: ${{ inputs.dev_model }}
+          DEV_BASE_URL: ${{ inputs.dev_provider == 'adaption' && 'https://api.prod.adaptionlabs.ai/api/v1/' || 'https://generativelanguage.googleapis.com/v1beta/openai/' }}
         run: |
           python3 - <<'PY'
           import os, pathlib
@@ -56,7 +63,7 @@ jobs:
           for line in p.read_text().splitlines():
               if line.startswith("model_api:"):
                   lines.append(f"model_api: openai-compatible/{os.environ['DEV_MODEL']}")
-                  lines.append("model_base_url: https://generativelanguage.googleapis.com/v1beta/openai/")
+                  lines.append(f"model_base_url: {os.environ['DEV_BASE_URL']}")
               else:
                   lines.append(line)
           p.write_text("\n".join(lines) + "\n")
@@ -123,6 +130,7 @@ jobs:
         if: steps.gate.outputs.run == 'true'
         env:
           DEV_MODEL: ${{ inputs.dev_model }}
+          DEV_BASE_URL: ${{ inputs.dev_provider == 'adaption' && 'https://api.prod.adaptionlabs.ai/api/v1/' || 'https://generativelanguage.googleapis.com/v1beta/openai/' }}
         run: |
           python3 - <<'PY'
           import os, pathlib
@@ -131,7 +139,7 @@ jobs:
           for line in p.read_text().splitlines():
               if line.startswith("model_api:"):
                   lines.append(f"model_api: openai-compatible/{os.environ['DEV_MODEL']}")
-                  lines.append("model_base_url: https://generativelanguage.googleapis.com/v1beta/openai/")
+                  lines.append(f"model_base_url: {os.environ['DEV_BASE_URL']}")
               else:
                   lines.append(line)
           p.write_text("\n".join(lines) + "\n")
