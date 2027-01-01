@@ -231,6 +231,14 @@ class Agent:
 
     async def run_tool(self, name: str, args: dict) -> str:
         b = self.bridge
+        required = {"exec": "command", "read_file": "path",
+                    "write_file": "path", "http": "url"}.get(name)
+        if required and not args.get(required):
+            return json.dumps({"ok": False, "error":
+                f"missing required argument {required} for {name}; retry with it"})
+        if name == "write_file" and "content" not in args:
+            return json.dumps({"ok": False, "error":
+                "missing required argument content for write_file; retry with it"})
         blocked = self._mcp_guard(name, args)
         if blocked is not None:
             return blocked
@@ -381,7 +389,7 @@ class Agent:
                                      "content": result})
             if finished is not None:
                 self.summary = finished
-                if not self.written and finish_rejections < 3:
+                if finish_rejections < 3:
                     # Wave-1 failure: agent finished with zero files under
                     # files/ and scored 0. Reject finish until a deliverable
                     # exists (write_file or exec-created under the graded

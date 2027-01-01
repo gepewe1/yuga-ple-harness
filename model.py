@@ -67,7 +67,7 @@ class HttpStatusError(Exception):
         self.body = body
 
 
-async def _post_json(url: str, body: dict, headers: dict, timeout: float = 600.0,
+async def _post_json(url: str, body: dict, headers: dict, timeout: float = 180.0,
                      surrogate: bool = False) -> dict:
     """POST JSON with retry/backoff. Runs the blocking HTTP call in a thread."""
     def _once() -> dict:
@@ -94,15 +94,15 @@ async def _post_json(url: str, body: dict, headers: dict, timeout: float = 600.0
 
     delay = 2.0
     last_exc: Exception | None = None
-    for attempt in range(6):
+    for attempt in range(4):
         try:
             return await asyncio.to_thread(_once)
         except HttpStatusError as exc:
-            if not _is_retryable(exc.code) or attempt == 5:
+            if not _is_retryable(exc.code) or attempt == 3:
                 raise
             last_exc = exc
         except Exception as exc:  # dropped connection, timeout, reset
-            if attempt == 5:
+            if attempt == 3:
                 raise
             last_exc = exc
         await asyncio.sleep(delay)
@@ -206,8 +206,13 @@ class OpenAICompatClient:
                                   thought_signature=signature))
         usage = out.get("usage") or {}
         details = usage.get("prompt_tokens_details") or {}
+        content = choice.get("content") or ""
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") if isinstance(part, dict) else str(part)
+                for part in content)
         return Reply(
-            text=choice.get("content") or "",
+            text=content,
             tool_calls=calls,
             input_tokens=usage.get("prompt_tokens", 0),
             output_tokens=usage.get("completion_tokens", 0),
