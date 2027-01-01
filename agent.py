@@ -77,7 +77,7 @@ SYSTEM_PROMPT = """You are an autonomous professional-engineering agent working 
 Method:
 1. First inspect the project: list files, read the instruction documents and every input file that matters (drawings data, spreadsheets, specs). Extract an explicit checklist of deliverables, formats, and binding constraints (codes, limits, safety requirements).
 2. Do the engineering work with tools. Prefer computing with exec (python3) over mental arithmetic; save intermediate calculations as files so they can be checked.
-3. Write deliverables with write_file at the EXACT paths the task instruction names. Graders read only specific deliverable paths, almost always under /app/files/... (e.g. /app/files/<project>/output/solution.py) or /filesystem/.../output/submission.zip — a file in the workdir root or anywhere else scores zero. Extract the exact deliverable path(s) from the instruction (including any output/ subfolder and exact filename) before writing, and write there. If the instruction truly names no path, write under /app/files/. Prefer plain text formats (.md, .csv, .txt, .json) unless the task names another format. NEVER call finish before at least one deliverable file exists at its expected path; a summary in chat is not a deliverable.
+3. Write deliverables with write_file at the EXACT paths the task instruction names. Graders read only specific deliverable paths, almost always under /app/files/... (e.g. /app/files/<project>/output/solution.py) or /filesystem/.../output/submission.zip — a file in the workdir root or anywhere else scores zero. Extract the exact deliverable path(s) from the instruction (including any output/ subfolder and exact filename) before writing, and write there. A relative path like output/solution.py means <workdir>/output/solution.py. Write a first draft deliverable by half your turn budget, then improve it; never spend the whole budget inspecting inputs. If the instruction truly names no path, write under /app/files/. Prefer plain text formats (.md, .csv, .txt, .json) unless the task names another format. NEVER call finish before at least one deliverable file exists at its expected path; a summary in chat is not a deliverable.
 4. Before finishing, re-read each deliverable and check it against your checklist: every required item present, numbers consistent, units stated, constraints satisfied. Fix anything that fails.
 5. Call finish with a summary of what was produced and where.
 
@@ -368,6 +368,7 @@ class Agent:
     async def _turns(self, instruction: str, messages: list) -> None:
         b = self.bridge
         verified = False
+        warned_half = False
         turn = 0
         while turn < self.max_turns:
             if b.cancelled:
@@ -376,6 +377,28 @@ class Agent:
                 await b.log("time reserve reached; finishing")
                 break
             turn += 1
+            if not warned_half and turn >= max(1, self.max_turns // 2):
+                warned_half = True
+                # Probe #11: the model spent all 30 turns OCR-ing drawings
+                # and never wrote a deliverable. At half budget, force a
+                # draft onto the graded path before more inspection.
+                if not await self._created_deliverables(instruction):
+                    exact = self._deliverable_paths(instruction)
+                    where = (" ".join(exact) if exact else
+                             "<workdir>/output/<deliverable file>")
+                    await b.log("half turn budget used, no deliverable yet; "
+                                "injecting draft warning")
+                    messages.append({"role": "user", "content":
+                        f"WARNING: half your turn budget is used ({turn}/"
+                        f"{self.max_turns}) and NO deliverable exists yet at "
+                        f"the graded path(s): {where}. Stop inspecting inputs. "
+                        "Write a complete first-draft deliverable NOW with "
+                        "write_file at that exact path using what you already "
+                        "know (state assumptions explicitly where data is "
+                        "missing), verify it exists with exec ls, then use "
+                        "the remaining turns to improve it. A draft on the "
+                        "graded path scores; perfect analysis with no file "
+                        "scores zero."})
             _digest_old_results(messages)
             reply = await self.client.chat(messages, TOOLS)
             await b.usage(reply)
@@ -436,19 +459,30 @@ class Agent:
         else:
             await b.log("max turns reached; finishing")
 
-    @staticmethod
-    def _deliverable_paths(instruction: str) -> list[str]:
+    def _deliverable_paths(self, instruction: str) -> list[str]:
         """Exact graded paths named in the instruction, if any.
 
         Capture copies only the task's listed deliverable paths, so a file
         anywhere else under /app/files scores zero. Prefer paths with an
         output/submission segment; otherwise file-like paths outside any
-        input folder.
+        input folder. Instructions often name only a RELATIVE path
+        (probe #11: "output/solution.py" with workdir
+        /app/files/<project>); resolve those against the workdir, or the
+        guard/salvage never learn their destination.
         """
         found = []
         for raw in re.findall(r"(?:/app/files|/filesystem)/[^\s'\"\)\]\},;]+",
                               instruction or ""):
             p = raw.rstrip(".:")
+            if p not in found and "/input" not in p:
+                found.append(p)
+        for raw in re.findall(
+                r"(?<![\w/.-])(?:\./)?(?:output|submission)/"
+                r"[^\s'\"\)\]\},;]+", instruction or ""):
+            rel = raw.rstrip(".:").removeprefix("./")
+            if not re.search(r"\.[A-Za-z0-9]{1,8}$", rel):
+                continue  # bare folder mention, not a deliverable file
+            p = self.workdir.rstrip("/") + "/" + rel
             if p not in found and "/input" not in p:
                 found.append(p)
         strong = [p for p in found if "/output/" in p or "/submission/" in p]
@@ -466,8 +500,14 @@ class Agent:
         """
         exact = self._deliverable_paths(instruction)
         if exact:
+            # Existence is not enough: tasks ship an unchanged stub at the
+            # deliverable path, and capture diffs against baseline, so a
+            # stub older than the session marker must NOT count (probe
+            # #11) — only files written this session do.
             tests = "; ".join(
-                f"test -f {shlex.quote(p)} && echo {shlex.quote(p)}"
+                f"test -f {shlex.quote(p)} && "
+                f"test {shlex.quote(p)} -nt /tmp/.ple_session_start && "
+                f"echo {shlex.quote(p)}"
                 for p in exact)
             r = await self.run_tool("exec", {"command": tests + "; true"})
         else:
@@ -487,7 +527,9 @@ class Agent:
         model error, stubborn finish) scored 0 with empty artifacts.
         If an exact deliverable is missing, copy the best file the agent
         did write there; if it wrote nothing, leave the summary there.
-        Never overwrites an existing deliverable.
+        Never overwrites a deliverable written this session, but DOES
+        overwrite an unchanged pre-existing stub (mtime not newer than
+        the session marker), which capture would otherwise drop.
         """
         try:
             exact = self._deliverable_paths(instruction)
