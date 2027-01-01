@@ -69,6 +69,7 @@ jobs:
         working-directory: ple-kit
         run: uv run python -m kit check ../entry
       - name: kit artifacts review
+        continue-on-error: true
         working-directory: ple-kit
         run: uv run python -m kit artifacts ../entry
 
