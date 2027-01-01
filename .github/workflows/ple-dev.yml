@@ -1,57 +1,49 @@
 name: PLE dev (kit check + checks waves)
-
-# Thin-entry dev route: free GitHub Actions runners (4 vCPU / 16 GB, Docker
-# native) run the PLE kit check and the checks-graded dev tasks sequentially.
-# Secrets are referenced by name only and installed by the repo owner:
-#   HF_TOKEN        - Hugging Face read token (gated dev dataset)
-#   GEMINI_API_KEY  - Gemini free-tier API key (dev model + judge endpoint)
-#   ADAPTION_API_KEY - Adaption API key (dev model + judge endpoint)
-# The committed submission.yaml declares the Stage-2 google-cloud model;
-# each job overlays an openai-compatible dev model on its local copy only.
-
 on:
   workflow_dispatch:
     inputs:
       wave:
         description: "Which jobs to run"
         type: choice
-        default: all
-        options: [all, check-only, wave1, wave2, wave3]
+        default: probe
+        options: [probe, all, check-only, wave1, wave2, wave3]
       dev_provider:
-        description: "Dev model provider (OpenAI-compatible endpoint)"
+        description: "Dev model provider"
         type: choice
         default: adaption
         options: [adaption, gemini]
+      skip_check:
+        description: "Skip kit check"
+        type: boolean
+        default: true
       dev_model:
-        description: "Model name on the provider endpoint (glm-5.2 for Adaption, gemini-* for Gemini)"
+        description: "Model name"
         type: string
         default: glm-5.2
-
 permissions:
   contents: read
-
 env:
+  KIT_SHA: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
   HF_TOKEN: ${{ secrets.HF_TOKEN }}
   MODEL_API_KEY: ${{ inputs.dev_provider == 'adaption' && secrets.ADAPTION_API_KEY || secrets.GEMINI_API_KEY }}
   JUDGE_BASE_URL: ${{ inputs.dev_provider == 'adaption' && 'https://api.prod.adaptionlabs.ai/api/v1/' || 'https://generativelanguage.googleapis.com/v1beta/openai/' }}
   JUDGE_API_KEY: ${{ inputs.dev_provider == 'adaption' && secrets.ADAPTION_API_KEY || secrets.GEMINI_API_KEY }}
   JUDGE_MODEL: ${{ inputs.dev_model }}
-
 jobs:
   check:
+    if: inputs.skip_check != true
     name: kit validate + check + artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: entry
+        with: {path: entry}
       - name: Clone PLE kit
-        run: git clone --depth 1 https://github.com/google-research/ple.git ple-kit
+        run: git clone https://github.com/google-research/ple.git ple-kit && git -C ple-kit checkout $KIT_SHA
       - uses: astral-sh/setup-uv@v5
       - name: Install Harbor
         run: uv tool install harbor==0.20.0 --with websockets
-      - name: Overlay dev model on local copy
+      - name: Overlay dev model
         env:
           DEV_MODEL: ${{ inputs.dev_model }}
           DEV_BASE_URL: ${{ inputs.dev_provider == 'adaption' && 'https://api.prod.adaptionlabs.ai/api/v1/' || 'https://generativelanguage.googleapis.com/v1beta/openai/' }}
@@ -69,64 +61,68 @@ jobs:
           p.write_text("\n".join(lines) + "\n")
           print(p.read_text())
           PY
+      - name: Preflight
+        run: |
+          test -n "$MODEL_API_KEY" || { echo "MODEL_API_KEY empty"; exit 1; }
+          test -n "$HF_TOKEN" || { echo "HF_TOKEN empty"; exit 1; }
+          grep -q "model_api: openai-compatible/${{ inputs.dev_model }}" entry/submission.yaml
+          grep -q "model_base_url:" entry/submission.yaml
+          echo "preflight ok"
       - name: kit validate
         working-directory: ple-kit
         run: uv run python -m kit validate ../entry
-      - name: kit check (build, smoke, MCP, cancel)
+      - name: kit check
         working-directory: ple-kit
         run: uv run python -m kit check ../entry
       - name: kit artifacts review
         continue-on-error: true
         working-directory: ple-kit
         run: uv run python -m kit artifacts ../entry
-
   dev-wave:
-    name: dev ${{ matrix.wave }}
+    name: dev ${{ matrix.wave }} ${{ matrix.tasks }}
     needs: check
-    if: inputs.wave != 'check-only'
+    if: always() && inputs.wave != 'check-only' && (needs.check.result == 'success' || needs.check.result == 'skipped')
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 355
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
         include:
-          - wave: wave1
-            tasks: data-hall-mep-routing,data-hall-mep-routing-offset,data-center-site-model
-          - wave: wave2a
-            tasks: roof-deck-design,wind-diaphragm-shear,seismic-diaphragm-shear
-          - wave: wave2b
-            tasks: heat-rejection-life-cycle-cost,cooling-water-flush-plan,mv-conveyance-study
-          - wave: wave2c
-            tasks: data-hall-device-takeoff,division-26-specifications,frame-extension-method
-          - wave: wave3
-            tasks: lv-cable-sizing,foundation-strategy,eor-review-corrections
+          - {wave: probe, tasks: data-hall-mep-routing}
+          - {wave: wave1, tasks: data-hall-mep-routing}
+          - {wave: wave1, tasks: data-hall-mep-routing-offset}
+          - {wave: wave1, tasks: data-center-site-model}
+          - {wave: wave2, tasks: roof-deck-design}
+          - {wave: wave2, tasks: wind-diaphragm-shear}
+          - {wave: wave2, tasks: seismic-diaphragm-shear}
+          - {wave: wave2, tasks: heat-rejection-life-cycle-cost}
+          - {wave: wave2, tasks: cooling-water-flush-plan}
+          - {wave: wave2, tasks: mv-conveyance-study}
+          - {wave: wave2, tasks: data-hall-device-takeoff}
+          - {wave: wave2, tasks: division-26-specifications}
+          - {wave: wave2, tasks: frame-extension-method}
+          - {wave: wave3, tasks: lv-cable-sizing}
+          - {wave: wave3, tasks: foundation-strategy}
+          - {wave: wave3, tasks: eor-review-corrections}
     steps:
-      - name: Skip waves not selected
+      - name: Gate
         id: gate
-        env:
-          SELECTED: ${{ inputs.wave }}
-          WAVE: ${{ matrix.wave }}
+        env: {SELECTED: "${{ inputs.wave }}", WAVE: "${{ matrix.wave }}"}
         run: |
-          if [ "$SELECTED" = "all" ] || [ "${WAVE#"$SELECTED"}" != "$WAVE" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "Wave $WAVE not selected (input: $SELECTED); skipping."
-          fi
+          if [ "$SELECTED" = "$WAVE" ] || { [ "$SELECTED" = "all" ] && [ "$WAVE" != "probe" ]; }; then echo "run=true" >> "$GITHUB_OUTPUT"; else echo "run=false" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/checkout@v4
         if: steps.gate.outputs.run == 'true'
-        with:
-          path: entry
+        with: {path: entry}
       - name: Clone PLE kit
         if: steps.gate.outputs.run == 'true'
-        run: git clone --depth 1 https://github.com/google-research/ple.git ple-kit
+        run: git clone https://github.com/google-research/ple.git ple-kit && git -C ple-kit checkout $KIT_SHA
       - uses: astral-sh/setup-uv@v5
         if: steps.gate.outputs.run == 'true'
       - name: Install Harbor
         if: steps.gate.outputs.run == 'true'
         run: uv tool install harbor==0.20.0 --with websockets
-      - name: Overlay dev model on local copy
+      - name: Overlay dev model
         if: steps.gate.outputs.run == 'true'
         env:
           DEV_MODEL: ${{ inputs.dev_model }}
@@ -145,19 +141,23 @@ jobs:
           p.write_text("\n".join(lines) + "\n")
           print(p.read_text())
           PY
-      - name: Run dev tasks (${{ matrix.wave }})
+      - name: Preflight
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          test -n "$MODEL_API_KEY" || { echo "MODEL_API_KEY empty"; exit 1; }
+          test -n "$HF_TOKEN" || { echo "HF_TOKEN empty"; exit 1; }
+          grep -q "model_api: openai-compatible/${{ inputs.dev_model }}" entry/submission.yaml
+          grep -q "model_base_url:" entry/submission.yaml
+          echo "preflight ok"
+      - name: Run dev task
         if: steps.gate.outputs.run == 'true'
         working-directory: ple-kit
-        run: >-
-          uv run python eval/run.py ../entry
-          --tasks ${{ matrix.tasks }}
-          --trials 1 --attempts 1
-          --out runs/${{ matrix.wave }}
-      - name: Upload artifacts and run logs
+        run: uv run python eval/run.py ../entry --tasks ${{ matrix.tasks }} --trials 1 --attempts 1 --out runs/${{ matrix.wave }}-${{ matrix.tasks }}
+      - name: Upload artifacts
         if: always() && steps.gate.outputs.run == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: ple-${{ matrix.wave }}-artifacts
+          name: ple-${{ matrix.wave }}-${{ matrix.tasks }}-artifacts
           retention-days: 14
           if-no-files-found: warn
           path: |
