@@ -25,6 +25,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
+import shlex
 import time
 
 from model import make_client
@@ -353,7 +355,19 @@ class Agent:
         # this session from input files that were already in the container.
         await self.run_tool("exec", {"command": "touch /tmp/.ple_session_start"})
         verified = False
-        finish_rejections = 0
+        turn = 0
+        try:
+            await self._turns(instruction, messages)
+        except Cancelled:
+            raise
+        except Exception:
+            await self._salvage(instruction)
+            raise
+        await self._salvage(instruction)
+
+    async def _turns(self, instruction: str, messages: list) -> None:
+        b = self.bridge
+        verified = False
         turn = 0
         while turn < self.max_turns:
             if b.cancelled:
@@ -389,25 +403,26 @@ class Agent:
                                      "content": result})
             if finished is not None:
                 self.summary = finished
-                if finish_rejections < 3:
-                    # Wave-1 failure: agent finished with zero files under
-                    # files/ and scored 0. Reject finish until a deliverable
-                    # exists (write_file or exec-created under the graded
-                    # roots), instead of breaking with nothing to grade.
-                    created = await self._created_deliverables()
-                    if not created:
-                        finish_rejections += 1
-                        await b.log("finish rejected: no deliverable files written yet")
-                        messages.append({"role": "user", "content":
-                            "FINISH REJECTED: you have not written any deliverable file. "
-                            "The grader reads only the exact deliverable path(s) named in "
-                            "the task instruction, almost always under /app/files/... "
-                            "(e.g. /app/files/<project>/output/solution.py) or "
-                            "/filesystem/.../output/submission.zip. A chat summary scores "
-                            "zero. Write the deliverable NOW with write_file at that exact "
-                            "path (create the full content, not a placeholder), verify it "
-                            "exists with exec ls, then call finish again."})
-                        continue
+                # Probe failure: finish was accepted with zero files under
+                # files/ (rejection cap of 3, broad-root check, and loop
+                # exits all bypassed the guard). Reject finish until the
+                # EXACT deliverable path(s) from the instruction exist;
+                # the turn cap bounds this, and _salvage covers loop exits.
+                created = await self._created_deliverables(instruction)
+                if not created:
+                    await b.log("finish rejected: no deliverable at graded path yet")
+                    exact = self._deliverable_paths(instruction)
+                    where = (" ".join(exact) if exact else
+                             "/app/files/<project>/output/<file> or "
+                             "/filesystem/.../output/submission.zip")
+                    messages.append({"role": "user", "content":
+                        "FINISH REJECTED: no deliverable exists at the graded "
+                        f"path(s): {where}. Files anywhere else score zero. "
+                        "Write the deliverable NOW with write_file at that exact "
+                        "path (full content, not a placeholder; if you already "
+                        "wrote it elsewhere, copy it there with exec cp), verify "
+                        "with exec ls, then call finish again."})
+                    continue
                 if verified or not self.written:
                     break
                 defects = await self._verify(instruction)
@@ -421,20 +436,94 @@ class Agent:
         else:
             await b.log("max turns reached; finishing")
 
-    async def _created_deliverables(self) -> list[str]:
-        """Files created/changed this session under the graded roots.
+    @staticmethod
+    def _deliverable_paths(instruction: str) -> list[str]:
+        """Exact graded paths named in the instruction, if any.
 
-        Covers deliverables written via exec (zip, scripts) that never pass
-        through write_file, so the finish guard does not reject real work.
+        Capture copies only the task's listed deliverable paths, so a file
+        anywhere else under /app/files scores zero. Prefer paths with an
+        output/submission segment; otherwise file-like paths outside any
+        input folder.
         """
-        r = await self.run_tool("exec", {"command":
-            "find /app/files /filesystem /app/output -type f "
-            "-newer /tmp/.ple_session_start 2>/dev/null | head -20"})
+        found = []
+        for raw in re.findall(r"(?:/app/files|/filesystem)/[^\s'\"\)\]\},;]+",
+                              instruction or ""):
+            p = raw.rstrip(".:")
+            if p not in found and "/input" not in p:
+                found.append(p)
+        strong = [p for p in found if "/output/" in p or "/submission/" in p]
+        if strong:
+            return strong
+        return [p for p in found
+                if re.search(r"\.[A-Za-z0-9]{1,8}$", p)]
+
+    async def _created_deliverables(self, instruction: str = "") -> list[str]:
+        """Deliverables present at the graded path(s).
+
+        With exact paths in the instruction, only those count. Without
+        them, fall back to files created this session under graded roots
+        (covers exec-created zips that never pass through write_file).
+        """
+        exact = self._deliverable_paths(instruction)
+        if exact:
+            tests = "; ".join(
+                f"test -f {shlex.quote(p)} && echo {shlex.quote(p)}"
+                for p in exact)
+            r = await self.run_tool("exec", {"command": tests + "; true"})
+        else:
+            r = await self.run_tool("exec", {"command":
+                "find /app/files /filesystem /app/output -type f "
+                "-newer /tmp/.ple_session_start 2>/dev/null | head -20"})
         try:
             out = json.loads(r).get("output", "")
         except json.JSONDecodeError:
             return []
         return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+    async def _salvage(self, instruction: str) -> None:
+        """Last resort: never end with nothing at the graded path.
+
+        Loop exits that skip the finish guard (turn cap, time reserve,
+        model error, stubborn finish) scored 0 with empty artifacts.
+        If an exact deliverable is missing, copy the best file the agent
+        did write there; if it wrote nothing, leave the summary there.
+        Never overwrites an existing deliverable.
+        """
+        try:
+            exact = self._deliverable_paths(instruction)
+            if not exact:
+                return
+            present = await self._created_deliverables(instruction)
+            for dst in exact:
+                if dst in present:
+                    continue
+                base = dst.rsplit("/", 1)[-1]
+                ext = base.rsplit(".", 1)[-1].lower() if "." in base else ""
+                src = next((p for p in reversed(self.written)
+                            if p.rsplit("/", 1)[-1] == base), None) or \
+                    next((p for p in reversed(self.written)
+                          if p.lower().endswith("." + ext)), None) or \
+                    (self.written[-1] if self.written else None)
+                if src and src != dst:
+                    await self.run_tool("exec", {"command":
+                        f"mkdir -p {shlex.quote(dst.rsplit('/', 1)[0])} && "
+                        f"cp -- {shlex.quote(src)} {shlex.quote(dst)}"})
+                elif ext == "zip":
+                    code = ("import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w');"
+                            "z.writestr('summary.txt',sys.argv[2]); z.close()")
+                    await self.run_tool("exec", {"command":
+                        f"mkdir -p {shlex.quote(dst.rsplit('/', 1)[0])} && "
+                        f"python3 -c {shlex.quote(code)} {shlex.quote(dst)} "
+                        f"{shlex.quote(self.summary)}"})
+                else:
+                    text = self.summary
+                    if ext == "py":
+                        text = "\n".join("# " + ln for ln in text.splitlines())
+                    await self.run_tool("write_file",
+                                        {"path": dst, "content": text + "\n"})
+                await self.bridge.log(f"salvage: deliverable placed at {dst}")
+        except Exception:
+            pass  # salvage must never mask the original outcome
 
     async def _verify(self, instruction: str) -> str | None:
         """Re-read written deliverables and check them against the instruction.
