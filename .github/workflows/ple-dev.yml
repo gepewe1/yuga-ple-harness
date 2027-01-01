@@ -89,7 +89,7 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - {wave: probe, tasks: data-hall-mep-routing}
+          - {wave: probe, tasks: seismic-diaphragm-shear}
           - {wave: wave1, tasks: data-hall-mep-routing}
           - {wave: wave1, tasks: data-hall-mep-routing-offset}
           - {wave: wave1, tasks: data-center-site-model}
