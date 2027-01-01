@@ -471,15 +471,15 @@ class Agent:
         guard/salvage never learn their destination.
         """
         found = []
-        for raw in re.findall(r"(?:/app/files|/filesystem)/[^\s'\"\)\]\},;]+",
+        for raw in re.findall(r"(?:/app/files|/filesystem)/[^\s'\"`\)\]\},;]+",
                               instruction or ""):
-            p = raw.rstrip(".:")
+            p = raw.rstrip(".:`")
             if p not in found and "/input" not in p:
                 found.append(p)
         for raw in re.findall(
                 r"(?<![\w/.-])(?:\./)?(?:output|submission)/"
-                r"[^\s'\"\)\]\},;]+", instruction or ""):
-            rel = raw.rstrip(".:").removeprefix("./")
+                r"[^\s'\"`\)\]\},;]+", instruction or ""):
+            rel = raw.rstrip(".:`").removeprefix("./")
             if not re.search(r"\.[A-Za-z0-9]{1,8}$", rel):
                 continue  # bare folder mention, not a deliverable file
             p = self.workdir.rstrip("/") + "/" + rel
