@@ -6,7 +6,7 @@ on:
         description: "Which jobs to run"
         type: choice
         default: probe
-        options: [probe, all, check-only, wave1, wave2, wave3]
+        options: [probe, all, check-only, wave1, wave2, wave3, retry2]
       dev_provider:
         description: "Dev model provider"
         type: choice
@@ -20,6 +20,10 @@ on:
         description: "Model name"
         type: string
         default: glm-5.2
+    judge_model:
+    description: "Judge model name"
+    type: string
+    default: deepseek-v4.1-flash-1017
 permissions:
   contents: read
 env:
@@ -28,7 +32,7 @@ env:
   MODEL_API_KEY: ${{ inputs.dev_provider == 'adaption' && secrets.ADAPTION_API_KEY || secrets.GEMINI_API_KEY }}
   JUDGE_BASE_URL: ${{ inputs.dev_provider == 'adaption' && 'https://api.prod.adaptionlabs.ai/api/v1/' || 'https://generativelanguage.googleapis.com/v1beta/openai/' }}
   JUDGE_API_KEY: ${{ inputs.dev_provider == 'adaption' && secrets.ADAPTION_API_KEY || secrets.GEMINI_API_KEY }}
-  JUDGE_MODEL: ${{ inputs.dev_model }}
+  JUDGE_MODEL: ${{ inputs.judge_model }}
 jobs:
   check:
     if: inputs.skip_check != true
@@ -105,6 +109,8 @@ jobs:
           - {wave: wave3, tasks: lv-cable-sizing}
           - {wave: wave3, tasks: foundation-strategy}
           - {wave: wave3, tasks: eor-review-corrections}
+          - {wave: retry2, tasks: lv-cable-sizing}
+          - {wave: retry2, tasks: eor-review-corrections}
     steps:
       - name: Gate
         id: gate
