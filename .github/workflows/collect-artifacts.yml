@@ -1,0 +1,30 @@
+name: Collect dev artifacts (no model calls)
+on: {workflow_dispatch: {}}
+permissions: {contents: write, actions: read}
+env: {KIT_SHA: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2, GH_TOKEN: "${{ github.token }}"}
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: entry}
+      - name: Collect 13 successful task artifacts
+        working-directory: entry
+        run: python3 collect_artifacts.py
+      - name: Clone PLE kit
+        run: git clone https://github.com/google-research/ple.git ple-kit && git -C ple-kit checkout $KIT_SHA
+      - uses: astral-sh/setup-uv@v5
+      - name: Validate artifacts
+        working-directory: ple-kit
+        run: uv run python -m kit artifacts ../entry
+      - name: Commit artifacts
+        working-directory: entry
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add artifacts artifacts-summary.json
+          git commit -m "Add dev artifacts from 13 successful tasks (run 53120197932)"
+          git push
+      - uses: actions/upload-artifact@v4
+        with: {name: artifacts-summary, path: entry/artifacts-summary.json}
