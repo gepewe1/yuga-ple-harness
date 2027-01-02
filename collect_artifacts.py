@@ -34,7 +34,7 @@ for t in TASKS:
             for task in r.get("tasks",[]):
                 if task.get("id")==t: summary.append({"task":t,"score":task.get("score"),"seconds":task.get("seconds"),"tokens":task.get("tokens"),"status":task.get("status")})
     m=json.loads(z.read("entry/artifacts/manifest.json"))
-    if manifest is None: manifest=m; manifest["tasks"]={}
+    if manifest is None: manifest=dict(m); manifest["tasks"]={}
     manifest["tasks"].update({t:m["tasks"][t]})
     print(t,"ok",a["size_in_bytes"])
 (out/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
