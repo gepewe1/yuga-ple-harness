@@ -30,14 +30,14 @@ budget — with a `done` frame and summary so partial deliverables grade.
 
 ## Development setup (honest scope)
 
-Dev-set artifacts in this repo were generated on the `checks`-graded
-subset of the 29 public dev tasks, run sequentially on free GitHub Actions
-runners (4 vCPU / 16 GB) with a Gemini free-tier model through its
-OpenAI-compatible endpoint, because the full dev set needs a 6 CPU /
-16.25 GB Docker slot and ~17 GB of world images for the rubric tasks.
-Tasks without an `artifacts/` folder were not run and score 0; the
-writeup reports the mean over all 29 tasks with that stated plainly.
-No paid model calls were used at any point.
+Dev-set artifacts in this repo were generated for 13 of the 29 public dev
+tasks (the 12 `checks`-graded tasks plus `foundation-strategy`), run on
+free GitHub Actions runners (4 vCPU / 16 GB) with a hosted open-weight
+model (`glm-5.2`) through an OpenAI-compatible endpoint. Two
+`checks-judge` tasks exported no artifacts because the external judge
+endpoint did not answer (`judge_status='unavailable'`); 14 rubric/world
+tasks were not run and score 0. `artifacts-summary.json` records per-task
+scores and the mean over all 29 tasks. No paid model calls were used.
 
 ## License
 
