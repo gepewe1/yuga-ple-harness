@@ -1,0 +1,148 @@
+{
+  "run": "53120197932",
+  "tasks_run": 13,
+  "dev_tasks_total": 29,
+  "mean_over_29": 0.010306896551724138,
+  "mean_over_run": 0.022992307692307694,
+  "excluded_judge_unavailable": [
+    "lv-cable-sizing",
+    "eor-review-corrections"
+  ],
+  "per_task": [
+    {
+      "task": "data-hall-mep-routing",
+      "score": 0.0,
+      "seconds": 1546,
+      "tokens": {
+        "input": 469473,
+        "cache": 409600,
+        "output": 8825
+      },
+      "status": "ok"
+    },
+    {
+      "task": "data-hall-mep-routing-offset",
+      "score": 0.0,
+      "seconds": 903,
+      "tokens": {
+        "input": 127086,
+        "cache": 116416,
+        "output": 5546
+      },
+      "status": "ok"
+    },
+    {
+      "task": "data-center-site-model",
+      "score": 0.0,
+      "seconds": 754,
+      "tokens": {
+        "input": 25040,
+        "cache": 12672,
+        "output": 467
+      },
+      "status": "ok"
+    },
+    {
+      "task": "roof-deck-design",
+      "score": 0.0,
+      "seconds": 343,
+      "tokens": {
+        "input": 859918,
+        "cache": 389568,
+        "output": 11882
+      },
+      "status": "ok"
+    },
+    {
+      "task": "wind-diaphragm-shear",
+      "score": 0.0,
+      "seconds": 476,
+      "tokens": {
+        "input": 765124,
+        "cache": 436480,
+        "output": 20672
+      },
+      "status": "ok"
+    },
+    {
+      "task": "seismic-diaphragm-shear",
+      "score": 0.0,
+      "seconds": 297,
+      "tokens": {
+        "input": 615661,
+        "cache": 373888,
+        "output": 9916
+      },
+      "status": "ok"
+    },
+    {
+      "task": "heat-rejection-life-cycle-cost",
+      "score": 0.0,
+      "seconds": 275,
+      "tokens": {
+        "input": 934616,
+        "cache": 515968,
+        "output": 8124
+      },
+      "status": "ok"
+    },
+    {
+      "task": "cooling-water-flush-plan",
+      "score": 0.0,
+      "seconds": 7,
+      "tokens": null,
+      "status": "ok"
+    },
+    {
+      "task": "mv-conveyance-study",
+      "score": 0.0,
+      "seconds": 197,
+      "tokens": {
+        "input": 821526,
+        "cache": 544128,
+        "output": 6368
+      },
+      "status": "ok"
+    },
+    {
+      "task": "data-hall-device-takeoff",
+      "score": 0.0,
+      "seconds": 255,
+      "tokens": {
+        "input": 643604,
+        "cache": 279232,
+        "output": 8290
+      },
+      "status": "ok"
+    },
+    {
+      "task": "division-26-specifications",
+      "score": 0.0,
+      "seconds": 352,
+      "tokens": {
+        "input": 826164,
+        "cache": 469888,
+        "output": 12352
+      },
+      "status": "ok"
+    },
+    {
+      "task": "frame-extension-method",
+      "score": 0.2989,
+      "seconds": 1269,
+      "tokens": {
+        "input": 925438,
+        "cache": 286144,
+        "output": 30999
+      },
+      "status": "ok"
+    },
+    {
+      "task": "foundation-strategy",
+      "score": 0.0,
+      "seconds": 5,
+      "tokens": null,
+      "status": "ok"
+    }
+  ]
+}
